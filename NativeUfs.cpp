@@ -46,6 +46,8 @@ void boot_progress_poll (void) __attribute__((weak));
 volatile uint32_t native_ufs_probe_calls = 0;
 volatile uint32_t native_ufs_matched = 0;
 volatile uint32_t native_ufs_probe_requested = 0;
+// T0 readiness report (probe 20), 256 bytes, layout UfsT0Report in RootReadiness.h; read by the hw.ufs_t0 sysctl.
+uint32_t native_ufs_t0_words[64] = {0};
 volatile uint32_t native_ufs_mapped = 0;
 volatile uint32_t native_ufs_status = 0;
 // Root start: 1 entered, 2 host up, 3 layout found; the last soft-failure reason (a static string), for the boot page.
@@ -385,6 +387,10 @@ void NativeUfs::adoptAndRead (unsigned level)
   }
 
   auto command = [&] (uint8_t lun, const uint8_t *cdb, unsigned cdbLength, bool toHost, uint32_t length) -> UfsResult {
+#if defined(NATIVE_UFS_READ_ONLY) && NATIVE_UFS_READ_ONLY
+    // Read-only build: a data-out command is refused before anything is built or rung (no caller passes one; this makes it structural).
+    if (length && !toHost) return UfsResult { 0xf, 0, 0xffff, 0, 0, 0 };
+#endif
     uint8_t *utrd = virt;
     uint8_t *ucd = virt + ucdOffset;
     zero32 (utrd, 32);
@@ -1005,6 +1011,7 @@ static uint32_t be32w (const uint8_t *at)
 #include "RootLayout.h"
 #include "RootWindowRead.h"
 #include "RootPublication.h"
+#include "RootReadiness.h"
 
 }
 
@@ -1974,6 +1981,12 @@ bool NativeUfs::start (IOService *provider)
            layout->window[1].name, layout->window[1].offset, layout->window[1].size, sig[1][0], sig[1][1], seen[1],
            be32w (layout->window[0].sha256), be32w (layout->window[0].sha256 + 4), be32w (layout->window[0].sha256 + 8), be32w (layout->window[0].sha256 + 12),
            be32w (layout->window[1].sha256), be32w (layout->window[1].sha256 + 4), be32w (layout->window[1].sha256 + 8), be32w (layout->window[1].sha256 + 12));
+  }
+  if (probe == 20) {
+    // T0 UFS readiness (read-only): capacity, GPT primary+backup, first userdata blocks -> native_ufs_t0 (hw.ufs_t0). No panic,
+    // no persistence; start() returns false so boot continues to the RAM root.
+    t0Run (native_ufs_t0_words);
+    return false;
   }
   if (probe == 14) {
     // Immediate memory snapshot at root-device start, before the userspace that triggers jetsam.

@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Shared production command path. Included inside the root transport namespace.
+//
+// NATIVE_UFS_READ_ONLY=1 (build option, default 0) compiles out every way to write the medium: host-to-device DMA, the WRITE(10) and
+// SYNCHRONIZE CACHE commands, and the opening of the store and log windows. Nothing in the object can then issue them, whatever the
+// boot arguments say. Used by the read-only hardware checks (native-ufs-probe=10/11).
+#ifndef NATIVE_UFS_READ_ONLY
+#define NATIVE_UFS_READ_ONLY 0
+#endif
 // The host harness replaces only MMIO, DMA synchronization, clock and lock primitives.
 struct HardwareTransferPort {
   uint64_t deadline;
@@ -33,8 +40,14 @@ static uint32_t loadBe32 (const uint8_t *at)
 static IOReturn hostSubmit (uint32_t direction, uint32_t dataBytes, uint32_t timeoutUs, uint32_t *ocs)
 {
   *ocs = 15;
+#if NATIVE_UFS_READ_ONLY
+  // Read-only build: the only data direction is device -> host.
+  if (!timeoutUs || dataBytes > kDataMax || (dataBytes & 3) ||
+      (dataBytes ? direction != 2 : direction != 0)) return kIOReturnBadArgument;
+#else
   if (!timeoutUs || dataBytes > kDataMax || (dataBytes & 3) ||
       (dataBytes ? (direction != 1 && direction != 2) : direction != 0)) return kIOReturnBadArgument;
+#endif
   if (gHost.poisoned) return kIOReturnNotReady;
   if (read32 (gHost.hc, 0x58) != 0) {
     gHost.poisoned = true;
@@ -164,12 +177,21 @@ static IOReturn hostScsiDir (uint8_t lun, const uint8_t *cdb, unsigned cdbLength
                              uint32_t timeoutUs, uint32_t *scsiStatus)
 {
   *scsiStatus = 0xffff;
+#if NATIVE_UFS_READ_ONLY
+  if (!cdb || !cdbLength || cdbLength > 16 || dataBytes > kDataMax || direction == 1 || direction > 2 ||
+      (dataBytes & 3) || (dataBytes ? !direction : direction)) return kIOReturnBadArgument;
+#else
   if (!cdb || !cdbLength || cdbLength > 16 || dataBytes > kDataMax || direction > 2 ||
       (dataBytes & 3) || (dataBytes ? !direction : direction)) return kIOReturnBadArgument;
+#endif
   if (!hostClearUcd ()) return kIOReturnNotReady;
   uint8_t *ucd = gHost.virt + kUcdOffset;
   ucd[0] = 0x01;                      // COMMAND UPIU
+#if NATIVE_UFS_READ_ONLY
+  ucd[1] = direction == 2 ? 0x40 : 0x00;   // R: data in (no data-out flag exists in this build)
+#else
   ucd[1] = direction == 2 ? 0x40 : direction == 1 ? 0x20 : 0x00;   // R: data in, W: data out
+#endif
   ucd[2] = lun;
   putBe32 (ucd + 12, dataBytes);
   for (unsigned index = 0; index < cdbLength; index++) {
@@ -265,33 +287,49 @@ static uint64_t gStoreFirst = 0, gStoreBlocks = 0, gLogFirst = 0, gLogBlocks = 0
 
 static bool hostLogOpen (uint64_t first, uint64_t blocks)
 {
+#if NATIVE_UFS_READ_ONLY
+  (void) first; (void) blocks;
+  return false;   // read-only build: no write window can ever open
+#else
   if (gLogOpen || !blocks || first > 0xffffffffULL || blocks > 0xffffffffULL - first) return false;
   if (gStoreOpen && first < gStoreFirst + gStoreBlocks && gStoreFirst < first + blocks) return false;
   gLogFirst = first;
   gLogBlocks = blocks;
   gLogOpen = true;
   return true;
+#endif
 }
 
+#if !NATIVE_UFS_READ_ONLY
 static bool hostInWindow (uint64_t lba, uint32_t blocks)
 {
   if (gStoreOpen && lba >= gStoreFirst && lba - gStoreFirst < gStoreBlocks && blocks <= gStoreBlocks - (lba - gStoreFirst)) return true;
   return gLogOpen && lba >= gLogFirst && lba - gLogFirst < gLogBlocks && blocks <= gLogBlocks - (lba - gLogFirst);
 }
+#endif
 
 static bool hostStoreOpen (uint64_t first, uint64_t blocks)
 {
+#if NATIVE_UFS_READ_ONLY
+  (void) first; (void) blocks;
+  return false;   // read-only build: no write window can ever open
+#else
   if (gStoreOpen || !blocks || first > 0xffffffffULL || blocks > 0xffffffffULL - first) return false;
   if (gLogOpen && first < gLogFirst + gLogBlocks && gLogFirst < first + blocks) return false;
   gStoreFirst = first;
   gStoreBlocks = blocks;
   gStoreOpen = true;
   return true;
+#endif
 }
 
 // WRITE(10) of `blocks` 4096-byte blocks from src to lba on LUN 0; the range must lie inside one open window.
 static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const void *src, bool fua = false)
 {
+#if NATIVE_UFS_READ_ONLY
+  (void) lun; (void) lba; (void) blocks; (void) src; (void) fua;
+  return kIOReturnBadArgument;   // read-only build: no WRITE(10) is constructed anywhere
+#else
   if (!gHost.ready || !src || !blocks || blocks > kDataMax / 4096 || lun != 0 || !hostInWindow (lba, blocks)) {
     return kIOReturnBadArgument;
   }
@@ -304,11 +342,15 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
   IOReturn status = hostScsiDir (0, cdb, 10, 1, blocks * 4096U, 2000000, &scsi);
   IOLockUnlock (gHost.lock);
   return status;
+#endif
 }
 
 // SYNCHRONIZE CACHE(10) for the whole LUN: everything written so far is on the medium when this returns.
 static IOReturn hostSyncCache (void)
 {
+#if NATIVE_UFS_READ_ONLY
+  return kIOReturnBadArgument;   // read-only build: no SYNCHRONIZE CACHE is constructed anywhere
+#else
   if (!gHost.ready || (!gStoreOpen && !gLogOpen)) return kIOReturnNotReady;
   IOLockLock (gHost.lock);
   uint8_t cdb[10] = { 0x35 };
@@ -316,5 +358,6 @@ static IOReturn hostSyncCache (void)
   IOReturn status = hostScsiDir (0, cdb, 10, 0, 0, 10000000, &scsi);
   IOLockUnlock (gHost.lock);
   return status;
+#endif
 }
 
