@@ -1584,7 +1584,9 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
         return kIOReturnNotPrivileged;
       }
       __atomic_fetch_add (&native_ufs_verified_blocks, 1, __ATOMIC_RELAXED);
-      if (boot_progress_poll) boot_progress_poll ();
+#if defined(NATIVE_BOOT_PROGRESS_HOOK) && NATIVE_BOOT_PROGRESS_HOOK
+      if (boot_progress_poll) boot_progress_poll ();   // only in a CONFIG_XNU_BOOT_PROGRESS build, which defines the hook
+#endif
 #else
       (void) index; (void) data; (void) length;
 #endif
@@ -1675,22 +1677,83 @@ static bool mediaWithUuidExists (const char *uuid, NativeUfsBlock *window)
   return found;
 }
 
-// The owner SystemOS mount in kern_exec.c calls these two helpers. The
-// verified VirtIO driver authorizes each volume against the owner policy; this
-// UFS bring-up build accepts only the explicit native-ufs-allow-unverified
-// mode and resolves the published SystemOS volume by its APFS UUID.
+// The owner root audit, the SystemOS mount and the boot manifest in the kernel call these helpers.
+#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+// Verified build: authorization is the signed policy, never a boot-arg. This is the UFS branch of the verified VirtIO driver's
+// verifiedVolumeQuery (NativeVirtioBlock.cpp): the IOMedia with this BSD major/minor must be the only match, it must carry a
+// 36-character UUID (equal to `expectedUUID` when given), and walking its providers must reach a NativeUfsBlock window whose
+// owner-signed volume UUID equals that UUID. `manifestDigest`, when given, receives SHA-384 of the authenticated envelope.
+static int verifiedVolumeQuery (dev_t device, const char *expectedUUID, uint8_t *manifestDigest)
+{
+  if (manifestDigest) bzero (manifestDigest, SHA384_DIGEST_LENGTH);
+  OSDictionary *matching = IOService::serviceMatching ("IOMedia");
+  OSDictionary *properties = OSDictionary::withCapacity (2);
+  OSNumber *mjr = OSNumber::withNumber (static_cast<unsigned> (major (static_cast<uint32_t> (device))), 32);
+  OSNumber *mnr = OSNumber::withNumber (static_cast<unsigned> (minor (static_cast<uint32_t> (device))), 32);
+  if (!matching || !properties || !mjr || !mnr) {
+    OSSafeReleaseNULL (mnr); OSSafeReleaseNULL (mjr); OSSafeReleaseNULL (properties); OSSafeReleaseNULL (matching);
+    return 0;
+  }
+  bool ready = properties->setObject (kIOBSDMajorKey, mjr) && properties->setObject (kIOBSDMinorKey, mnr) &&
+               matching->setObject ("IOPropertyMatch", properties);
+  mnr->release (); mjr->release (); properties->release ();
+  OSIterator *iterator = ready ? IOService::getMatchingServices (matching) : nullptr;
+  matching->release ();
+  if (!iterator) return 0;
+  bool authenticated = false;
+  unsigned matches = 0;
+  while (OSObject *object = iterator->getNextObject ()) {
+    IOService *media = OSDynamicCast (IOService, object);
+    if (!media) continue;
+    if (++matches != 1) { authenticated = false; break; }
+    OSString *uuid = OSDynamicCast (OSString, media->getProperty ("UUID"));
+    if (!uuid || uuid->getLength () != 36 || (expectedUUID && strcmp (expectedUUID, uuid->getCStringNoCopy ()))) continue;
+    unsigned depth = 0;
+    for (IOService *provider = media; provider && depth < 64; provider = provider->getProvider ()) {
+      ++depth;
+      NativeUfsBlock *block = OSDynamicCast (NativeUfsBlock, provider);
+      if (!block) continue;
+      authenticated = block->authenticatesVolume (uuid->getCStringNoCopy (), manifestDigest);
+      break;
+    }
+  }
+  iterator->release ();
+  if (!authenticated || matches != 1) {
+    if (manifestDigest) bzero (manifestDigest, SHA384_DIGEST_LENGTH);
+    return 0;
+  }
+  return 1;
+}
+
+extern "C" int native_verified_block_root_authorized (dev_t device)
+{
+  return verifiedVolumeQuery (device, nullptr, nullptr);
+}
+
+extern "C" int native_verified_block_manifest_sha384 (dev_t device, const char *uuid, uint8_t digest[48])
+{
+  if (!digest) return 0;
+  bzero (digest, SHA384_DIGEST_LENGTH);
+  if (!uuid || strlen (uuid) != 36) return 0;
+  return verifiedVolumeQuery (device, uuid, digest);
+}
+#else
+// Bring-up build: accepts only the explicit native-ufs-allow-unverified mode.
 extern "C" int native_verified_block_root_authorized (dev_t device)
 {
   (void) device;
   return gAllowUnverifiedRoot ? 1 : 0;
 }
+#endif
 
 extern "C" int native_verified_block_volume_device (const char *uuid, dev_t *device, char *path, size_t size)
 {
   if (!uuid || !device || !path || size < 6 || strlen (uuid) != 36) return 0;
   *device = NODEV;
   path[0] = 0;
-  if (!gAllowUnverifiedRoot) return 0;
+#if !(defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK)
+  if (!gAllowUnverifiedRoot) return 0;   // verified build: native_verified_block_root_authorized below is the policy
+#endif
   // The APFS volume media appears asynchronously after the root window starts.
   // launchd is loaded immediately after root mount, so wait for the volume.
   for (unsigned attempt = 0; attempt < 100; ++attempt) {
@@ -1904,6 +1967,9 @@ bool NativeUfs::start (IOService *provider)
   PE_parse_boot_argn ("native-ufs-root", &rootMode, sizeof (rootMode));
   PE_parse_boot_argn ("native-ufs-allow-unverified", &allowUnverified, sizeof (allowUnverified));
   gAllowUnverifiedRoot = allowUnverified == 1;
+#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+  if (gAllowUnverifiedRoot) IOLog ("NativeUfs: native-ufs-allow-unverified is ignored: this build authorizes the root only through the owner-signed policy\n");
+#endif
   native_ufs_probe_requested = probe != 0;
   // Default: match for observability only, never touch the controller. Hardware work runs once,
   // from the root-device personality; the ufshc nub match stays observation-only.
